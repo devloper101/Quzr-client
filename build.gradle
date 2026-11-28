@@ -1,0 +1,161 @@
+
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+    id 'maven-publish'
+}
+
+def meteorUpstreamJar = file('upstream/meteor-client/build/libs/meteor-client-26.3-local.jar')
+def wurstUpstreamJar = file('upstream/Wurst7/build/libs/Wurst-Client-v7.57-MC26.3.jar')
+def orbitCompileJar = file("${buildDir}/upstream/orbit-0.2.4.jar")
+def mergedClientsJar = file("${buildDir}/generated/quzr-integrated-clients.jar")
+def windowsHost = System.getProperty('os.name').toLowerCase().contains('windows')
+
+def buildUpstream = { String name, File directory, File output ->
+    tasks.register(name, Exec) {
+        workingDir directory
+        if (windowsHost) commandLine 'cmd', '/c', 'gradlew.bat', 'assemble'
+        else commandLine './gradlew', 'assemble'
+        inputs.files(fileTree("${directory}/src"), fileTree("${directory}/gradle"),
+            file("${directory}/build.gradle"), file("${directory}/build.gradle.kts"), file("${directory}/gradle.properties"))
+        outputs.file(output)
+    }
+}
+
+def buildMeteorClient = buildUpstream('buildMeteorClient', file('upstream/meteor-client'), meteorUpstreamJar)
+def buildWurstClient = buildUpstream('buildWurstClient', file('upstream/Wurst7'), wurstUpstreamJar)
+
+def mergeUpstreamClients = tasks.register('mergeUpstreamClients') {
+    dependsOn buildMeteorClient, buildWurstClient
+    inputs.files(meteorUpstreamJar, wurstUpstreamJar)
+    outputs.file(mergedClientsJar)
+    doLast {
+        mergedClientsJar.parentFile.mkdirs()
+        def entries = new LinkedHashMap<String, byte[]>()
+        def tweakerLines = new LinkedHashSet<String>()
+        [meteorUpstreamJar, wurstUpstreamJar].each { source ->
+            new java.util.zip.ZipFile(source).withCloseable { zip ->
+                zip.entries().each { entry ->
+                    if (entry.directory) return
+                    def path = entry.name
+                    if (path == 'fabric.mod.json' || path == 'META-INF/MANIFEST.MF' ||
+                        path.endsWith('.SF') || path.endsWith('.RSA') || path.endsWith('.DSA')) return
+                    if (path.endsWith('.class') && entries.containsKey(path)) {
+                        throw new GradleException("Duplicate upstream client class while merging: ${path}")
+                    }
+                    if (path.endsWith('.classtweaker') || path.endsWith('.accesswidener')) {
+                        def content = zip.getInputStream(entry).getText('UTF-8')
+                        content.readLines().each { line ->
+                            def trimmed = line.trim()
+                            if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith('classTweaker') && !trimmed.startsWith('accessWidener')) {
+                                tweakerLines.add(trimmed.replaceAll(/\s+/, ' '))
+                            }
+                        }
+                        return
+                    }
+                    if (!entries.containsKey(path)) {
+                        entries[path] = zip.getInputStream(entry).bytes
+                    }
+                }
+            }
+        }
+        entries['quzr-client.classtweaker'] = (['classTweaker v1 official'] + tweakerLines).join('\n').concat('\n').getBytes('UTF-8')
+        new java.util.zip.ZipOutputStream(new FileOutputStream(mergedClientsJar)).withCloseable { out ->
+            entries.each { path, bytes ->
+                out.putNextEntry(new java.util.zip.ZipEntry(path))
+                out.write(bytes)
+                out.closeEntry()
+            }
+        }
+    }
+}
+
+def extractOrbit = tasks.register('extractOrbitCompileJar') {
+    dependsOn buildMeteorClient
+    inputs.file(meteorUpstreamJar)
+    outputs.file(orbitCompileJar)
+    doLast {
+        def archive = new java.util.zip.ZipFile(meteorUpstreamJar)
+        try {
+            def entry = archive.getEntry('META-INF/jars/orbit-0.2.4.jar')
+            if (entry == null) throw new GradleException('Meteor source jar does not contain Orbit 0.2.4.')
+            orbitCompileJar.parentFile.mkdirs()
+            archive.getInputStream(entry).withCloseable { input ->
+                orbitCompileJar.withOutputStream { output -> output << input }
+            }
+        } finally {
+            archive.close()
+        }
+    }
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = 'quzr-client'
+}
+
+repositories {
+    mavenCentral()
+
+    maven {
+        url = 'https://maven.fabricmc.net/'
+    }
+
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+
+    // Bundle Fabric API so Wurst works without a separate Fabric API install.
+    include "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+
+    // Meteor supplies the module, command, setting, and event systems used by the addon.
+    compileOnly "net.fabricmc:fabric-loader:${loader_version}"
+    compileOnly files(meteorUpstreamJar)
+    compileOnly files(orbitCompileJar)
+
+}
+
+tasks.named('compileJava') {
+    dependsOn buildMeteorClient, extractOrbit
+}
+
+processResources {
+    dependsOn mergeUpstreamClients
+    inputs.property "version", project.version
+
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+tasks.named('jar') {
+    dependsOn mergeUpstreamClients
+    from({ zipTree(mergedClientsJar) })
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = "UTF-8"
+}
+
+tasks.named('test') {
+    // src/test also holds the plain-Java CaveBurstSimulation proof harness (no JUnit).
+    failOnNoDiscoveredTests = false
+}
+
+// Run with: ./gradlew caveBurstSimulation
+tasks.register('caveBurstSimulation', JavaExec) {
+    group = 'verification'
+    description = 'Runs the cave climb/mace/totem simulation proof.'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.macekill.addon.modules.macekill.CaveBurstSimulation'
+}

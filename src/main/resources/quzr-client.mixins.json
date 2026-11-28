@@ -1,0 +1,18 @@
+{
+  "required": true,
+  "package": "com.quzr.client.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "MinecraftMixin",
+    "QuzrDashboardKeyMixin",
+    "QuzrPauseScreenMixin",
+    "WurstHudMixin",
+    "WurstGuiMixin",
+    "MeteorGuiMixin",
+    "QuzrDashboardRendererMixin",
+    "QuzrTitleScreenMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
